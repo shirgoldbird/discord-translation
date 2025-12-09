@@ -2,17 +2,20 @@ import { EndBehaviorType, VoiceReceiver } from '@discordjs/voice';
 import { GuildMember, TextChannel, Snowflake } from 'discord.js';
 import { pipeline } from 'node:stream';
 import { OggLogicalBitstream, OpusHead } from 'prism-media/dist/opus';
-import { transcribeAudio } from './deepl';
-import { translateToMultipleLanguages } from './deepl';
+import { streamAudioToDeepL, VoiceStreamResult } from './deepl';
 import { getUserPreferences } from './preferences';
 import { Readable } from 'stream';
 
 interface RecordingState {
   active: boolean;
   audioChunks: Buffer[];
+  transcriptBuffer: string;
+  translationsBuffer: Record<string, string>;
+  lastMessageTime: number;
 }
 
 const recordingStates = new Map<Snowflake, RecordingState>();
+const MESSAGE_BATCH_DELAY_MS = 2000; // Send messages every 2 seconds if receiving updates
 
 export async function createListeningStream(
   receiver: VoiceReceiver,
@@ -38,15 +41,52 @@ export async function createListeningStream(
 
   console.log(`🎤 Started recording ${member.displayName}`);
 
-  // Collect audio chunks
-  const audioChunks: Buffer[] = [];
-  const recordingState: RecordingState = { active: true, audioChunks: [] };
+  // Get user preferences
+  const prefs = getUserPreferences(userId);
+  if (!prefs?.transcriptionChannelId) {
+    console.log(`⚠️ No transcription channel configured for ${member.displayName}`);
+    return;
+  }
+
+  const channel = member.guild.channels.cache.get(
+    prefs.transcriptionChannelId
+  ) as TextChannel;
+
+  if (!channel) {
+    console.log(`⚠️ Transcription channel not found for ${member.displayName}`);
+    return;
+  }
+
+  // Get or create webhook for this user's channel
+  let webhook = (await channel.fetchWebhooks()).find(
+    (wh) => wh.name === 'Translation Bot'
+  );
+
+  if (!webhook) {
+    try {
+      webhook = await channel.createWebhook({
+        name: 'Translation Bot',
+        reason: 'Created for voice transcription',
+      });
+    } catch (error) {
+      console.error(`❌ Failed to create webhook for ${member.displayName}:`, error);
+      return;
+    }
+  }
+
+  // Initialize recording state
+  const recordingState: RecordingState = {
+    active: true,
+    audioChunks: [],
+    transcriptBuffer: '',
+    translationsBuffer: {},
+    lastMessageTime: Date.now(),
+  };
   recordingStates.set(userId, recordingState);
 
   // Collect audio data
   oggStream.on('data', (chunk: Buffer) => {
     if (recordingState.active) {
-      audioChunks.push(chunk);
       recordingState.audioChunks.push(chunk);
     }
   });
@@ -54,85 +94,62 @@ export async function createListeningStream(
   oggStream.on('end', async () => {
     recordingState.active = false;
     
-    if (audioChunks.length === 0) {
+    if (recordingState.audioChunks.length === 0) {
       recordingStates.delete(userId);
       return;
     }
 
     try {
       // Combine all chunks into a single buffer
-      const audioBuffer = Buffer.concat(audioChunks);
+      const audioBuffer = Buffer.concat(recordingState.audioChunks);
       const audioStream = Readable.from(audioBuffer);
 
-      // Transcribe using DeepL Voice API
-      console.log(`📝 Transcribing audio for ${member.displayName}...`);
-      const transcript = await transcribeAudio(audioStream);
-      
-      if (!transcript || transcript.trim().length === 0) {
-        console.log(`⚠️ No transcription for ${member.displayName}`);
-        recordingStates.delete(userId);
-        return;
+      // Get source language (auto-detect) and target languages
+      const sourceLang = 'auto'; // DeepL will auto-detect
+      const targetLangs = prefs?.languages || [];
+
+      console.log(`📝 Streaming audio to DeepL Voice API for ${member.displayName}...`);
+      if (targetLangs.length > 0) {
+        console.log(`🌍 Will translate to: ${targetLangs.join(', ')}`);
       }
 
-      console.log(`✅ Transcribed: "${transcript}"`);
-
-      // Get user preferences
-      const prefs = getUserPreferences(userId);
-      if (!prefs?.transcriptionChannelId) {
-        console.log(`⚠️ No transcription channel configured for ${member.displayName}`);
-        recordingStates.delete(userId);
-        return;
-      }
-
-      const channel = member.guild.channels.cache.get(
-        prefs.transcriptionChannelId
-      ) as TextChannel;
-
-      if (!channel) {
-        console.log(`⚠️ Transcription channel not found for ${member.displayName}`);
-        recordingStates.delete(userId);
-        return;
-      }
-
-      // Get or create webhook for this user's channel
-      let webhook = (await channel.fetchWebhooks()).find(
-        (wh) => wh.name === 'Translation Bot'
+      // Stream audio and receive transcriptions/translations in real-time
+      const result = await streamAudioToDeepL(
+        audioStream,
+        sourceLang,
+        targetLangs,
+        {
+          onTranscript: (transcript: string) => {
+            recordingState.transcriptBuffer += transcript + ' ';
+            recordingState.lastMessageTime = Date.now();
+          },
+          onTranslation: (lang: string, text: string) => {
+            recordingState.translationsBuffer[lang] = text;
+            recordingState.lastMessageTime = Date.now();
+          },
+        }
       );
 
-      if (!webhook) {
-        try {
-          webhook = await channel.createWebhook({
-            name: 'Translation Bot',
-            reason: 'Created for voice transcription',
-          });
-        } catch (error) {
-          console.error(`❌ Failed to create webhook for ${member.displayName}:`, error);
-          recordingStates.delete(userId);
-          return;
-        }
+      // Clean up
+      recordingStates.delete(userId);
+
+      if (!result.transcript || result.transcript.trim().length === 0) {
+        console.log(`⚠️ No transcription for ${member.displayName}`);
+        return;
       }
 
+      console.log(`✅ Transcribed: "${result.transcript.trim()}"`);
+
       // Format message with original and translations
-      let messageContent = `**Original:** ${transcript}`;
+      let messageContent = `**Original:** ${result.transcript.trim()}`;
 
-      if (prefs?.languages && prefs.languages.length > 0) {
-        console.log(`🌍 Translating to: ${prefs.languages.join(', ')}`);
-        try {
-          const translations = await translateToMultipleLanguages(
-            transcript,
-            prefs.languages
-          );
+      if (Object.keys(result.translations).length > 0) {
+        const translationLines = Object.entries(result.translations).map(
+          ([lang, text]) => `**${lang.toUpperCase()}:** ${text}`
+        );
 
-          const translationLines = Object.entries(translations).map(
-            ([lang, text]) => `**${lang.toUpperCase()}:** ${text}`
-          );
-
-          if (translationLines.length > 0) {
-            messageContent += '\n\n' + translationLines.join('\n');
-          }
-        } catch (error) {
-          console.error(`❌ Translation error for ${member.displayName}:`, error);
-          messageContent += '\n\n*Translation failed*';
+        if (translationLines.length > 0) {
+          messageContent += '\n\n' + translationLines.join('\n');
         }
       }
 
@@ -146,7 +163,6 @@ export async function createListeningStream(
       console.log(`✅ Posted transcription for ${member.displayName}`);
     } catch (error) {
       console.error(`❌ Error processing audio for ${member.displayName}:`, error);
-    } finally {
       recordingStates.delete(userId);
     }
   });
@@ -158,4 +174,3 @@ export async function createListeningStream(
     }
   });
 }
-

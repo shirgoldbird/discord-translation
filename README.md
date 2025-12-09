@@ -4,17 +4,20 @@ A Discord bot that transcribes voice calls using DeepL's Voice API and translate
 
 ## Features
 
-- 🎤 Real-time voice transcription using DeepL Voice API
-- 🌍 Translation to multiple languages per user
+- 🎤 Real-time voice transcription and translation using DeepL Voice API (WebSocket streaming)
+- 🌍 Translation to multiple languages per user (up to 5 languages simultaneously)
 - 💬 Webhook-based messages with original speaker's avatar and username
 - ⚙️ Per-user language preferences
 - 📝 Per-user transcription channel configuration
+- ⚡ Low-latency streaming with real-time results
 
 ## Prerequisites
 
 - Node.js 18+ (for native fetch support)
 - Discord Bot Token
-- DeepL API Key (with Voice API access)
+- DeepL API Pro subscription with Voice API access (required for v3 Voice API)
+  - Note: Voice API is available on request for DeepL API Pro customers
+  - See [DeepL Voice API Documentation](https://developers.deepl.com/api-reference/voice#translate-speech-in-realtime)
 
 ## Discord Bot Setup
 
@@ -178,18 +181,37 @@ Leave the voice channel and stop transcribing.
 ## Usage Flow
 
 1. Each user sets their transcription channel using `/set-channel`
-2. Each user adds their preferred translation languages using `/add-language`
+2. Each user adds their preferred translation languages using `/add-language` (up to 5 languages)
 3. A user joins a voice channel and runs `/join` to start the bot
 4. When users speak, the bot:
-   - Buffers audio until 2 seconds of inactivity, then sends it for transcription
-   - Transcribes their speech using DeepL Voice API
-   - Translates to their configured languages
-   - Posts the original transcription + translations to their configured channel
+   - Captures audio in real-time (OPUS format in OGG container)
+   - Streams audio to DeepL Voice API via WebSocket
+   - Receives transcriptions and translations in real-time
+   - After 2 seconds of inactivity, posts the complete transcription + translations to their configured channel
    - Uses webhooks to mimic their avatar and username
+
+## Technical Details
+
+The bot uses DeepL's Voice API v3 which provides:
+- **Real-time streaming**: Audio is streamed via WebSocket for low latency
+- **Combined transcription + translation**: Both happen in a single API call
+- **Multiple target languages**: Up to 5 languages can be translated simultaneously
+- **Auto language detection**: Source language is automatically detected
+- **OPUS audio format**: Optimized for low bandwidth (32 kbps recommended)
 
 ## Configuration Storage
 
 User preferences are stored in `user-preferences.json` in the project root. This file is automatically created and managed by the bot.
+
+## API Limitations
+
+Based on DeepL Voice API constraints:
+- Maximum 5 target languages per stream
+- Maximum streaming connection duration: 3 hours
+- Audio chunk size: should not exceed 100 kilobyte or 1 second duration
+- Recommended chunk duration: 50-250 milliseconds for low latency
+- Audio stream speed: maximum 2x real-time
+- Timeout: If no data is received for 30 seconds, the session will be terminated
 
 ## License
 
